@@ -306,9 +306,17 @@ func getScope(bean reflect.Type) (*Scope, error) {
 // current resolution's resolver so construction tracks dependency ownership.
 func (c *container) injectDependencies(beanID string, instance any, resolve func(string) (any, error)) error {
 	currentLogger().Debug("injecting dependencies", "beanID", beanID)
-	instanceElement := c.beans[beanID].Elem()
+	return c.injectDependenciesWithType(c.beans[beanID].Elem(), beanID, instance, resolve)
+}
+
+func (c *container) injectDependenciesWithType(instanceElement reflect.Type, beanID string, instance any, resolve func(string) (any, error)) error {
 	for i := range instanceElement.NumField() {
 		field := instanceElement.Field(i)
+		if field.Type.Kind() == reflect.Struct && field.Anonymous {
+			fieldToInject := reflect.ValueOf(instance).Elem().Field(i)
+			c.injectDependenciesWithType(field.Type, beanID, fieldToInject.Addr().Interface(), resolve)
+			continue
+		}
 		dependency, ok := field.Tag.Lookup(string(inject))
 		if !ok {
 			continue

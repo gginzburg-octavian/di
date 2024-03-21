@@ -53,6 +53,9 @@ var scopes = make(map[string]Scope)
 var singletonInstances = make(map[string]any)
 var userCreatedInstances = make(map[string]bool)
 var beanPostprocessors = make(map[reflect.Type][]func(bean any) error)
+var configureInstanceLock sync.RWMutex
+var configurations = make(map[reflect.Type]any)
+var configurationTypeCache = make(map[reflect.Type]reflect.Type)
 
 // InitializingBean provides a callback after field injection and context setup.
 type InitializingBean interface {
@@ -89,6 +92,20 @@ func RegisterBeanPostprocessor(beanType reflect.Type, postprocessor func(bean an
 		return errors.New("bean postprocessor must not be nil")
 	}
 	beanPostprocessors[beanType] = append(beanPostprocessors[beanType], postprocessor)
+	return nil
+}
+
+func RegisterBeanConfiguration[T any](configuration T) error {
+	initializeShutdownLock.Lock()
+	defer initializeShutdownLock.Unlock()
+	if containerState != uninitialized {
+		return errors.New("container is already initialized: can't register bean configuration")
+	}
+	confType := reflect.TypeOf(configuration)
+	if _, contains := configurations[confType]; contains {
+		return errors.New("configuration of this type is already registered")
+	}
+	configurations[confType] = configuration
 	return nil
 }
 
@@ -461,9 +478,48 @@ func validateFactoryInstance(beanInstance any) error {
 	return nil
 }
 
+func applyConfiguration(beanType reflect.Type, instance any) error {
+	configureInstanceLock.RLock()
+	configType, ok := configurationTypeCache[beanType]
+	configureInstanceLock.RUnlock()
+
+	if ok {
+		if configType != nil {
+			method := reflect.ValueOf(instance).MethodByName("Configure")
+			config := configurations[configType]
+			val := method.Call([]reflect.Value{reflect.ValueOf(config)})
+			if val[0].Interface() != nil {
+				return val[0].Interface().(error)
+			}
+		}
+		return nil
+	}
+	configureInstanceLock.Lock()
+	defer configureInstanceLock.Unlock()
+	configurationTypeCache[beanType] = nil
+	for configType, config := range configurations {
+		method := reflect.ValueOf(instance).MethodByName("Configure")
+		if method.IsValid() && method.Type().NumIn() == 1 {
+			if configType.AssignableTo(method.Type().In(0)) {
+				configurationTypeCache[beanType] = configType
+				val := method.Call([]reflect.Value{reflect.ValueOf(config)})
+				if val[0].Interface() != nil {
+					return val[0].Interface().(error)
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
 func (c *container) initializeInstance(ctx context.Context, beanID string, instance any) error {
 	if impl, ok := instance.(ContextAwareBean); ok {
 		impl.SetContext(ctx)
+	}
+	// Configure first, then PostConstruct
+	if err := applyConfiguration(reflect.TypeOf(instance), instance); err != nil {
+		return err
 	}
 	if impl, ok := instance.(InitializingBean); ok {
 		currentLogger().Debug("initializing bean", "beanID", beanID)

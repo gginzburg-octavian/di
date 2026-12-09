@@ -39,6 +39,7 @@ const (
 	unsupportedDependencyType        = "unsupported dependency type: all injections must be done by pointer, interface, slice or map"
 	beanAlreadyRegistered            = "bean with such ID is already registered, overwriting it"
 	requestScopedBeansCantBeInjected = "request-scoped beans can't be injected: they can only be retrieved from the web-context"
+	embeddedPointersCantBeInjected   = "embedded struct pointers can't receive field injection: embed the struct by value or inject the pointer with di.inject"
 )
 
 var initializeShutdownLock sync.Mutex
@@ -53,11 +54,10 @@ var scopes = make(map[string]Scope)
 var singletonInstances = make(map[string]any)
 var userCreatedInstances = make(map[string]bool)
 var beanPostprocessors = make(map[reflect.Type][]func(bean any) error)
-var configureInstanceLock sync.RWMutex
 var configurations = make(map[reflect.Type]any)
-var configurationTypeCache = make(map[reflect.Type]reflect.Type)
 
-// InitializingBean provides a callback after field injection and context setup.
+// InitializingBean provides a callback after field injection, context setup, and
+// configuration.
 type InitializingBean interface {
 	// PostConstruct runs before registered postprocessors. Returning an error
 	// fails the lookup or container startup. Hooks in a singleton field cycle
@@ -65,7 +65,7 @@ type InitializingBean interface {
 	PostConstruct() error
 }
 
-// ContextAwareBean receives a context before PostConstruct and postprocessors.
+// ContextAwareBean receives a context before Configure, PostConstruct, and postprocessors.
 // Request beans and their prototype dependencies receive a context derived from
 // the HTTP request; singleton dependencies and standalone prototype resolutions
 // receive context.Background. Failed request initialization cancels its context
@@ -95,11 +95,25 @@ func RegisterBeanPostprocessor(beanType reflect.Type, postprocessor func(bean an
 	return nil
 }
 
+// RegisterBeanConfiguration registers a configuration for beans that declare a
+// method Configure(config C) error. After SetContext and before PostConstruct,
+// the container passes Configure the one registered configuration whose dynamic
+// type is assignable to C. If none is assignable, Configure is not called, so
+// a bean that requires a configuration should check for it in PostConstruct.
+// Initialization fails if more than one is assignable, or if Configure returns
+// an error. Every registration form and scope is configured. Methods named
+// Configure with another signature are not called.
+//
+// One configuration may be registered per type; nil values are rejected.
+// Registration must precede startup, and Close clears all configurations.
 func RegisterBeanConfiguration[T any](configuration T) error {
 	initializeShutdownLock.Lock()
 	defer initializeShutdownLock.Unlock()
 	if containerState != uninitialized {
 		return errors.New("container is already initialized: can't register bean configuration")
+	}
+	if isNil(reflect.ValueOf(configuration)) {
+		return errors.New("bean configuration must not be nil")
 	}
 	confType := reflect.TypeOf(configuration)
 	if _, contains := configurations[confType]; contains {
@@ -107,6 +121,16 @@ func RegisterBeanConfiguration[T any](configuration T) error {
 	}
 	configurations[confType] = configuration
 	return nil
+}
+
+func isNil(value reflect.Value) bool {
+	switch value.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
+		return value.IsNil()
+	}
+	return false
 }
 
 // InitializeContainer creates, wires, and initializes registered singletons.
@@ -176,7 +200,10 @@ func InitializeContainer() (err error) {
 // RegisterBean registers a pointer-to-struct type for allocation and field injection.
 // A di.scope tag selects its scope; without one it is Singleton. For example,
 // reflect.TypeOf((*Service)(nil)) registers *Service. Fields tagged di.inject
-// accept pointers, interfaces, slices, or maps with string keys.
+// accept pointers, interfaces, slices, or maps with string keys. Untagged structs
+// embedded by value are injected the same way, at any depth; a type with di.inject
+// fields reachable only through an untagged embedded struct pointer is rejected.
+// The di.scope tag is read from the bean's own fields only.
 //
 // Registration must precede startup. A valid registration replaces any existing
 // bean with the same ID and returns overwritten=true. Invalid input leaves the
@@ -205,23 +232,67 @@ func RegisterBean(beanID string, beanType reflect.Type) (overwritten bool, err e
 	if err != nil {
 		return false, err
 	}
-	beanTypeElement := beanType.Elem()
-	for field := range beanTypeElement.Fields() {
-		if _, ok := field.Tag.Lookup(string(inject)); !ok {
-			continue
-		}
-		if field.Type.Kind() != reflect.Pointer && field.Type.Kind() != reflect.Interface &&
-			field.Type.Kind() != reflect.Slice && field.Type.Kind() != reflect.Map {
-			return false, errors.New(unsupportedDependencyType)
-		}
-		if field.Type.Kind() == reflect.Map && field.Type.Key().Kind() != reflect.String {
-			return false, errors.New(unsupportedDependencyType)
-		}
+	if err = validateInjectionFields(beanType.Elem()); err != nil {
+		return false, err
 	}
 	clearBeanRegistration(beanID)
 	beans[beanID] = beanType
 	scopes[beanID] = *beanScope
 	return overwritten, nil
+}
+
+// validateInjectionFields checks the tagged fields of a struct and of the
+// untagged structs it embeds by value, which receive injection as well. An
+// untagged embedded struct pointer is nil when the bean is allocated, so its
+// tagged fields could never be injected and are rejected instead of ignored.
+func validateInjectionFields(structType reflect.Type) error {
+	for field := range structType.Fields() {
+		if _, ok := field.Tag.Lookup(string(inject)); !ok {
+			if field.Anonymous && field.Type.Kind() == reflect.Struct {
+				if err := validateInjectionFields(field.Type); err != nil {
+					return err
+				}
+			}
+			if field.Anonymous && isStructPointer(field.Type) && hasInjectionFields(field.Type.Elem(), make(map[reflect.Type]bool)) {
+				return errors.New(embeddedPointersCantBeInjected)
+			}
+			continue
+		}
+		if field.Type.Kind() != reflect.Pointer && field.Type.Kind() != reflect.Interface &&
+			field.Type.Kind() != reflect.Slice && field.Type.Kind() != reflect.Map {
+			return errors.New(unsupportedDependencyType)
+		}
+		if field.Type.Kind() == reflect.Map && field.Type.Key().Kind() != reflect.String {
+			return errors.New(unsupportedDependencyType)
+		}
+	}
+	return nil
+}
+
+// hasInjectionFields reports whether a struct, or a struct it embeds by value
+// or by pointer, has a di.inject field. Seen types stop recursive embeddings.
+func hasInjectionFields(structType reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[structType] {
+		return false
+	}
+	seen[structType] = true
+	for field := range structType.Fields() {
+		if _, ok := field.Tag.Lookup(string(inject)); ok {
+			return true
+		}
+		if !field.Anonymous {
+			continue
+		}
+		if field.Type.Kind() == reflect.Struct && hasInjectionFields(field.Type, seen) ||
+			isStructPointer(field.Type) && hasInjectionFields(field.Type.Elem(), seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStructPointer(t reflect.Type) bool {
+	return t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct
 }
 
 // RegisterBeanInstance registers an existing non-nil pointer as a Singleton.
@@ -323,26 +394,27 @@ func getScope(bean reflect.Type) (*Scope, error) {
 // current resolution's resolver so construction tracks dependency ownership.
 func (c *container) injectDependencies(beanID string, instance any, resolve func(string) (any, error)) error {
 	currentLogger().Debug("injecting dependencies", "beanID", beanID)
-	return c.injectDependenciesWithType(c.beans[beanID].Elem(), beanID, instance, resolve)
+	return c.injectStructFields(beanID, reflect.ValueOf(instance).Elem(), resolve)
 }
 
-func (c *container) injectDependenciesWithType(instanceElement reflect.Type, beanID string, instance any, resolve func(string) (any, error)) error {
-	for i := range instanceElement.NumField() {
-		field := instanceElement.Field(i)
-		if field.Type.Kind() == reflect.Struct && field.Anonymous {
-			fieldToInject := reflect.ValueOf(instance).Elem().Field(i)
-			c.injectDependenciesWithType(field.Type, beanID, fieldToInject.Addr().Interface(), resolve)
-			continue
-		}
+// injectStructFields fills the tagged fields of an addressable struct value and,
+// recursively, of the untagged structs it embeds by value. Fields reached through
+// unexported fields or embedded structs of unexported types are set via their address.
+func (c *container) injectStructFields(beanID string, instance reflect.Value, resolve func(string) (any, error)) error {
+	for field, target := range instance.Fields() {
 		dependency, ok := field.Tag.Lookup(string(inject))
 		if !ok {
+			if field.Anonymous && field.Type.Kind() == reflect.Struct {
+				if err := c.injectStructFields(beanID, target, resolve); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		optionalDependency, err := isOptional(field)
 		if err != nil {
 			return err
 		}
-		target := reflect.ValueOf(instance).Elem().Field(i)
 		target = reflect.NewAt(target.Type(), unsafe.Pointer(target.UnsafeAddr())).Elem()
 		switch target.Kind() {
 		case reflect.Pointer, reflect.Interface:
@@ -478,47 +550,49 @@ func validateFactoryInstance(beanInstance any) error {
 	return nil
 }
 
-func applyConfiguration(beanType reflect.Type, instance any) error {
-	configureInstanceLock.RLock()
-	configType, ok := configurationTypeCache[beanType]
-	configureInstanceLock.RUnlock()
-
-	if ok {
-		if configType != nil {
-			method := reflect.ValueOf(instance).MethodByName("Configure")
-			config := configurations[configType]
-			val := method.Call([]reflect.Value{reflect.ValueOf(config)})
-			if val[0].Interface() != nil {
-				return val[0].Interface().(error)
-			}
-		}
+// applyConfiguration passes the one registered configuration assignable to the
+// parameter of the bean's Configure method. A bean with no assignable
+// configuration is left alone: Configure is found by name, so it may be an
+// unrelated method of a type that does not use bean configuration. It looks the
+// configuration up on every call: the registry is frozen while lookups run, and
+// Configure may itself look up other beans.
+func (c *container) applyConfiguration(beanID string, instance any) error {
+	method := reflect.ValueOf(instance).MethodByName("Configure")
+	if !method.IsValid() || !isConfigureMethod(method.Type()) {
 		return nil
 	}
-	configureInstanceLock.Lock()
-	defer configureInstanceLock.Unlock()
-	configurationTypeCache[beanType] = nil
-	for configType, config := range configurations {
-		method := reflect.ValueOf(instance).MethodByName("Configure")
-		if method.IsValid() && method.Type().NumIn() == 1 {
-			if configType.AssignableTo(method.Type().In(0)) {
-				configurationTypeCache[beanType] = configType
-				val := method.Call([]reflect.Value{reflect.ValueOf(config)})
-				if val[0].Interface() != nil {
-					return val[0].Interface().(error)
-				}
-				break
-			}
+	var candidates []reflect.Type
+	for configurationType := range c.configurations {
+		if configurationType.AssignableTo(method.Type().In(0)) {
+			candidates = append(candidates, configurationType)
 		}
 	}
-	return nil
+	if len(candidates) == 0 {
+		currentLogger().Debug("skipping Configure without a matching configuration",
+			"beanID", beanID, "parameterType", method.Type().In(0).String())
+		return nil
+	}
+	if len(candidates) > 1 {
+		return errors.New("more than one configuration found for bean: " + beanID)
+	}
+	currentLogger().Debug("configuring bean", "beanID", beanID, "configurationType", candidates[0].String())
+	configuration := reflect.ValueOf(c.configurations[candidates[0]])
+	err, _ := method.Call([]reflect.Value{configuration})[0].Interface().(error)
+	return err
+}
+
+// isConfigureMethod reports whether a Configure method has the func(T) error
+// signature. Methods of other shapes are not configuration callbacks.
+func isConfigureMethod(method reflect.Type) bool {
+	return method.NumIn() == 1 && !method.IsVariadic() &&
+		method.NumOut() == 1 && method.Out(0) == reflect.TypeFor[error]()
 }
 
 func (c *container) initializeInstance(ctx context.Context, beanID string, instance any) error {
 	if impl, ok := instance.(ContextAwareBean); ok {
 		impl.SetContext(ctx)
 	}
-	// Configure first, then PostConstruct
-	if err := applyConfiguration(reflect.TypeOf(instance), instance); err != nil {
+	if err := c.applyConfiguration(beanID, instance); err != nil {
 		return err
 	}
 	if impl, ok := instance.(InitializingBean); ok {
@@ -614,8 +688,9 @@ func GetBeanScopes() map[string]Scope {
 // Close stops new lookups, waits for active lookups, and closes singletons in
 // reverse initialization order. Close errors are logged and cleanup continues.
 // Concurrent callers wait for the same shutdown and container reset to finish.
-// It also waits for startup or rollback in progress. All registrations and
-// postprocessors are cleared, allowing a fresh registration and startup cycle.
+// It also waits for startup or rollback in progress. All registrations,
+// postprocessors, and configurations are cleared, allowing a fresh registration
+// and startup cycle.
 // Supplied instances can be closed even if InitializeContainer was never called.
 // Stop application work before calling Close: returned beans can outlive a lookup.
 // Do not call Close from a factory, initialization callback, or bean closer, or
@@ -667,4 +742,5 @@ func resetContainerWithoutLock() {
 	singletonInstances = make(map[string]any)
 	userCreatedInstances = make(map[string]bool)
 	beanPostprocessors = make(map[reflect.Type][]func(bean any) error)
+	configurations = make(map[reflect.Type]any)
 }
